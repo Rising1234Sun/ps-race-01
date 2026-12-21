@@ -50,14 +50,14 @@ def capture(state, ticks, now):
             row[s] = [q.previous, q.opening, q.price]
 
 
-def histories(state, grid):
+def histories(state, grid, start=1):
     data = {}
     bars = state["bars"]
     for sym in TRACK:
         if sym not in bars.get(str(grid), {}):
             continue
         path, missing = [], 0
-        for k in range(1, grid + 1):
+        for k in range(start, grid + 1):
             item = bars.get(str(k), {}).get(sym)
             if not item:
                 if not path or missing >= 1 or k in (6, grid):
@@ -70,7 +70,7 @@ def histories(state, grid):
                 if abs(item[1] / path[1] - 1) > .003 or abs(item[0] / path[0] - 1) > .006:
                     break
                 path.append(item[2])
-        if len(path) == grid + 2:
+        if len(path) == grid - start + 3:
             data[sym] = path
     return data
 
@@ -80,8 +80,13 @@ def prepare(state, ticks, now, equity):
     if not 8 <= grid <= 24 or (now - START) % 300 < 45:
         return
     data = histories(state, grid)
+    if len(data) < 8 and grid > 8:
+        data = histories(state, grid, grid - 7)
+        state["shock"] = True
     tradable = set(state["tradable"]).intersection(ticks)
     weights = basket(data, tradable, set(state["borrow"]))
+    if state.get("shock"):
+        weights = {s: .45 * w for s, w in weights.items()}
     prices = {s: x[-1] for s, x in data.items()}
     targets = quantities(weights, prices, equity)
     gross, net, beta = exposure(targets, prices)
@@ -91,6 +96,33 @@ def prepare(state, ticks, now, equity):
     state["plan"] = dict(targets=targets, ref={s: prices[s] for s in targets},
                          start=start, finish=start + 420)
     record("组合已锁定", size=len(targets), gross=round(gross), net=round(net), beta=round(beta))
+
+
+def ready(state, ticks, now):
+    plan = state["plan"]
+    if not plan or now < plan["start"] or state["fills"]:
+        return True
+    available = {-1: 0, 1: 0}
+    jumps = 0
+    for s, target in plan["targets"].items():
+        if s not in ticks or not -2 <= now - ticks[s].stamp <= 30:
+            continue
+        change = ticks[s].price / plan["ref"][s] - 1
+        sign = 1 if target > 0 else -1
+        if abs(change) > .018:
+            jumps += 1
+        elif change * sign <= .0075 and state["tries"].get(s, 0) < 3:
+            available[sign] += 1
+    if min(available.values()) >= 3:
+        return True
+    if jumps >= 3 or now >= plan["finish"] - 60:
+        if now < START + 119 * 60:
+            state["shock"] = True
+            state["plan"] = None
+            record("重选组合", jumps=jumps)
+        else:
+            state["exit"] = "可成交标的不足"
+    return False
 
 
 def action(state, holdings, marks, ticks, now):
@@ -145,7 +177,7 @@ class Runner:
         self.v, self.st, self.save, self.binding = venue, state, save, binding
         self.feeds = feeds
         self.ledger = Ledger(venue, state, save, binding)
-        self.last_log = self.last_audit = self.last_fill = self.last_sync = 0
+        self.last_log = self.last_audit = self.last_fill = self.last_sync = self.last_flat = 0
         self.ticks = {}
 
     def audit(self):
@@ -208,7 +240,7 @@ class Runner:
         if now < START:
             self.feeds.stream.start()
             return min(15, START - now)
-        if st.get("flat") and not st["pending"]:
+        if st.get("flat") and not st["pending"] and now - self.last_flat < 300:
             if now >= END + 905:
                 if self.audit()["complete"]:
                     return None
@@ -225,6 +257,8 @@ class Runner:
                 return 2
             self.last_sync = now
         held, marks = self.balances()
+        if held:
+            st["flat"] = False
         if now - self.last_fill > 45 or st.get("last_total") != st["total"]:
             fills = self.v.pages("fills")
             if any(x["asset_class"] != "stock" or x.get("liquidation") for x in fills):
@@ -238,9 +272,11 @@ class Runner:
             st["exit"] = "计划外持仓"
         st["exit"] = st["exit"] or stop_reason(st["equity"], st["peak"], st["fills"], minute)
         if st["exit"] and not held:
+            if not st.get("flat"):
+                record("已核对空仓", reason=st["exit"], equity=st["equity"], fills=st["fills"])
             st["flat"] = True
+            self.last_flat = time.time()
             self.save()
-            record("已核对空仓", reason=st["exit"], equity=st["equity"], fills=st["fills"])
             self.feeds.stream.close()
             return 5
         if now >= CLOSE + 14400:
@@ -255,12 +291,14 @@ class Runner:
             st["universe_time"] = time.time()
         if not st["exit"] and not st["plan"] and minute > 125:
             st["exit"] = "行情不足，放弃开仓"
-        building = st["plan"] and now <= st["plan"]["finish"]
+        building = (st["plan"] and now <= st["plan"]["finish"] and
+                    any(held.get(s, 0) != q for s, q in st["plan"]["targets"].items()))
         if (not st["exit"] and (not st["plan"] or building)) or (now >= CLOSE and len(marks) < len(held)):
             self.ticks, health = self.feeds.sample(now >= CLOSE)
             st["health"] = health
-            if not st["plan"] and not st["exit"]:
+            if not st["exit"] and not st["fills"]:
                 capture(st, self.ticks, time.time())
+            if not st["plan"] and not st["exit"]:
                 prepare(st, self.ticks, time.time(), st["equity"])
         else:
             self.ticks = {}
@@ -273,6 +311,9 @@ class Runner:
             record("运行", minute=round(minute, 2), equity=st["equity"], positions=len(held),
                    count=st["fills"], orders=st["total"], fresh=len(self.ticks), reason=st["exit"])
             self.last_log = now
+        if not st["exit"] and not held and not ready(st, self.ticks, time.time()):
+            self.save()
+            return 10
         self.save()
         if st.get("blind") and not st["exit"]:
             return 5
@@ -306,14 +347,23 @@ def main():
         path = LOCAL / "state.json"
         state = read_state(path, sha, binding["receipt"]["agent_id"])
         save = lambda: commit_state(path, state)
-        venue = Venue(os.environ.pop("CT_API_KEY"))
+        key = sys.stdin.readline().strip() if sys.argv[1:] == ["--stdin"] else os.environ.pop("CT_API_KEY")
+        need(key, "未提供凭据")
+        venue = Venue(key)
         runner = Runner(venue, state, save, binding, Feeds(state["bases"]))
+        record("已启动", commit=sha[:8], open_at=START, close_at=CLOSE)
         retry = 1
         try:
             while True:
                 try:
                     if (LOCAL / "STOP").exists():
                         state["exit"] = "手动停止"
+                    if not state.get("preflight") and time.time() < START:
+                        runner.balances()
+                        runner.ledger.reconcile(time.time())
+                        runner.audit()
+                        state["preflight"] = time.time()
+                        save()
                     delay = runner.step()
                     if delay is None:
                         return
