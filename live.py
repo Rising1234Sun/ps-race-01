@@ -10,6 +10,7 @@ from decimal import Decimal
 from pathlib import Path
 
 import portfolio
+import field
 from portfolio import BETA, basket, exposure, quantities, stop_reason
 from quotes import Feeds, TRACK
 from venue import (START, CLOSE, END, WINDOW, Halt, Ledger, Refused, Transient,
@@ -106,7 +107,17 @@ def scale_in(st, held, marks, now):
     plan = st["plan"]
     if not plan or st["exit"] or plan.get("added") or st.get("blind") or st.get("shock"):
         return
-    if not 600 <= now - plan["start"] <= 3000 or st["equity"] < 100000 + portfolio.TRIGGER:
+    minute = (now - START) / 60
+    mode, gap = portfolio.backdrop(st, minute)
+    limit, trigger = 3000, portfolio.TRIGGER
+    if minute > 65 and mode != "等待参考":
+        if gap < 120 or minute >= 160 or st["equity"] <= 100050:
+            return
+        if mode == "追赶":
+            limit = 6300
+        else:
+            trigger = 65
+    if not 600 <= now - plan["start"] <= limit or st["equity"] < 100000 + trigger:
         return
     if st["peak"] - st["equity"] > 100 or len(held) < 6 or set(held) != set(marks):
         return
@@ -198,12 +209,13 @@ def action(state, holdings, marks, ticks, now):
 
 
 class Runner:
-    def __init__(self, venue, state, save, binding, feeds):
+    def __init__(self, venue, state, save, binding, feeds, field_reader=None):
         self.v, self.st, self.save, self.binding = venue, state, save, binding
         self.feeds = feeds
         self.ledger = Ledger(venue, state, save, binding)
         self.last_log = self.last_audit = self.last_fill = self.last_sync = self.last_flat = 0
         self.ticks = {}
+        self.field_reader = field_reader
 
     def audit(self):
         st = self.st
@@ -262,6 +274,8 @@ class Runner:
             return min(120, START - 120 - now)
         if now >= END + 1800:
             return None
+        if self.field_reader and now < CLOSE and not st.get("flat"):
+            field.update(st, self.field_reader.view(now), now)
         if now < START:
             self.feeds.stream.start()
             return min(15, START - now)
@@ -295,7 +309,7 @@ class Runner:
             st["exit"] = "历史持仓保护"
         if st["plan"] and not set(held) <= st["plan"]["targets"].keys():
             st["exit"] = "计划外持仓"
-        st["exit"] = st["exit"] or stop_reason(st["equity"], st["peak"], st["fills"], minute)
+        st["exit"] = st["exit"] or portfolio.decision(st, minute, len(held))
         if st["exit"] and not held:
             if not st.get("flat"):
                 record("已核对空仓", reason=st["exit"], equity=st["equity"], fills=st["fills"])
@@ -335,7 +349,8 @@ class Runner:
                 st["exit"] = "敞口失衡"
         if now - self.last_log >= 60:
             record("运行", minute=round(minute, 2), equity=st["equity"], positions=len(held),
-                   count=st["fills"], orders=st["total"], fresh=len(self.ticks), reason=st["exit"])
+                   count=st["fills"], orders=st["total"], fresh=len(self.ticks), reason=st["exit"],
+                   field=st.get("race"), mode=portfolio.backdrop(st, minute)[0])
             self.last_log = now
         if not st["exit"] and not held and not ready(st, self.ticks, time.time()):
             self.save()
@@ -376,7 +391,8 @@ def main():
         key = sys.stdin.readline().strip() if sys.argv[1:] == ["--stdin"] else os.environ.pop("CT_API_KEY")
         need(key, "未提供凭据")
         venue = Venue(key)
-        runner = Runner(venue, state, save, binding, Feeds(state["bases"]))
+        runner = Runner(venue, state, save, binding, Feeds(state["bases"]),
+                        field.Standings(binding["handle"]))
         record("已启动", commit=sha[:8], open_at=START, close_at=CLOSE)
         retry = 1
         try:

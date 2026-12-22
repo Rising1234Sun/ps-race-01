@@ -111,3 +111,41 @@ def stop_reason(equity, peak, count, minute):
     if peak >= 100300 and equity <= max(100070, peak - 320):
         return "保护收益"
     return ""
+
+
+def backdrop(st, minute):
+    race = st.get("race") or {}
+    if not race.get("ready"):
+        return "等待参考", 0.
+    gap = race["aim"] - (st["equity"] - 100000)
+    if gap <= 0:
+        return "守位", gap
+    if minute >= 280 or gap >= 400:
+        return "追赶", gap
+    return "接近", gap
+
+
+def decision(st, minute, count):
+    base = stop_reason(st["equity"], st["peak"], st["fills"], minute)
+    if base in ("收盘", "亏损限额") or st["fills"] + count < 10:
+        return base
+    race = st.get("race") or {}
+    if not race.get("ready"):
+        return base
+    profit = st["equity"] - 100000
+    peak = st["peak"] - 100000
+    projected = race["line"] * math.sqrt(365 / max(30, minute))
+    acceleration = race.get("speed", 0.) * min(110., 365-minute)
+    target = max(race["aim"] + acceleration, projected + 50)
+    cushion = max(45, (365-minute)*.55)
+    if minute >= 100 and profit > target + cushion and (minute >= 270 or peak-profit >= 70):
+        return "提前锁定"
+    if (minute >= 200 and peak >= target+60 and profit < max(target, peak-160)
+            and profit > max(race["line"]+25, projected+15)):
+        return "守位保护"
+    if minute >= 315 and profit > race["aim"] + acceleration:
+        return "尾盘保护"
+    if (base and minute < 300 and profit < target and peak < target
+            and profit > max(110, peak-375)):
+        return ""
+    return base
