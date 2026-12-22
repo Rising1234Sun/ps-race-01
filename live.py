@@ -9,6 +9,7 @@ import time
 from decimal import Decimal
 from pathlib import Path
 
+import portfolio
 from portfolio import BETA, basket, exposure, quantities, stop_reason
 from quotes import Feeds, TRACK
 from venue import (START, CLOSE, END, WINDOW, Halt, Ledger, Refused, Transient,
@@ -77,25 +78,48 @@ def histories(state, grid, start=1):
 
 def prepare(state, ticks, now, equity):
     grid = int((now - START) // 300)
-    if not 8 <= grid <= 24 or (now - START) % 300 < 45:
+    if not portfolio.FIRST_GRID <= grid <= 24 or (now - START) % 300 < 45:
         return
     data = histories(state, grid)
-    if len(data) < 8 and grid > 8:
-        data = histories(state, grid, grid - 7)
+    if len(data) < 8 and grid > portfolio.FIRST_GRID:
+        data = histories(state, grid, grid - portfolio.FIRST_GRID + 1)
         state["shock"] = True
+    if grid < 4 and portfolio.dislocation(data):
+        return
     tradable = set(state["tradable"]).intersection(ticks)
     weights = basket(data, tradable, set(state["borrow"]))
     if state.get("shock"):
         weights = {s: .45 * w for s, w in weights.items()}
     prices = {s: x[-1] for s, x in data.items()}
-    targets = quantities(weights, prices, equity)
+    full = quantities(weights, prices, equity)
+    targets = quantities({s: w*portfolio.FRACTION for s,w in weights.items()}, prices, equity)
     gross, net, beta = exposure(targets, prices)
-    if len(targets) < 6 or gross > 93000 or abs(net) > 3500 or abs(beta) > 22500:
+    if len(targets) < 6 or targets.keys() != full.keys() or gross > 97000 or abs(net) > 3500 or abs(beta) > 26000:
         return
     start = START + (grid + 1) * 300
-    state["plan"] = dict(targets=targets, ref={s: prices[s] for s in targets},
+    state["plan"] = dict(targets=targets, full=full, ref={s: prices[s] for s in targets},
                          start=start, finish=start + 420)
     record("组合已锁定", size=len(targets), gross=round(gross), net=round(net), beta=round(beta))
+
+
+def scale_in(st, held, marks, now):
+    plan = st["plan"]
+    if not plan or st["exit"] or plan.get("added") or st.get("blind") or st.get("shock"):
+        return
+    if not 600 <= now - plan["start"] <= 3000 or st["equity"] < 100000 + portfolio.TRIGGER:
+        return
+    if st["peak"] - st["equity"] > 100 or len(held) < 6 or set(held) != set(marks):
+        return
+    if set(held) != set(plan["targets"]) or any(held[s] != q for s, q in plan["targets"].items()):
+        return
+    targets = plan["full"]
+    gross, net, beta = exposure(targets, marks)
+    if (gross > 138000 or abs(net) > 4000 or abs(beta) > 34000 or
+            any(abs(q * marks[s]) > 17500 for s,q in targets.items())):
+        return
+    plan.update(added=True, ref=marks.copy(), targets=targets, finish=now+240)
+    st["tries"] = {}
+    record("分段调整", equity=st["equity"], gross=round(gross))
 
 
 def ready(state, ticks, now):
@@ -165,7 +189,8 @@ def action(state, holdings, marks, ticks, now):
         if abs(distance) > .018 or chase > .0075:
             continue
         amount = float(change) * q.price
-        if gross + abs(amount) > 95000 or abs(net + amount) > 14000:
+        if (gross + abs(amount) > 140000 or abs(net + amount) > 14000 or
+                abs(amount) > 12400 or abs(target*q.price)>17900):
             continue
         choices.append((abs(net + amount) + 30000 * chase, s, change, q.price))
     if choices:
@@ -216,7 +241,7 @@ class Runner:
             held[s] = q
             if x.get("mark_price") and x.get("marked_at") and abs(now - stamp(x["marked_at"])) < 75:
                 marked[s] = float(x["mark_price"])
-                if abs(marked[s] / float(x["avg_cost"]) - 1) > .045:
+                if math.copysign(1, float(q)) * (marked[s] / float(x["avg_cost"]) - 1) < -.045:
                     st["exit"] = "单腿波动限额"
         st["peak"] = max(st["peak"], equity)
         st["equity"] = equity
@@ -291,6 +316,7 @@ class Runner:
             st["universe_time"] = time.time()
         if not st["exit"] and not st["plan"] and minute > 125:
             st["exit"] = "行情不足，放弃开仓"
+        scale_in(st, held, marks, now)
         building = (st["plan"] and now <= st["plan"]["finish"] and
                     any(held.get(s, 0) != q for s, q in st["plan"]["targets"].items()))
         if (not st["exit"] and (not st["plan"] or building)) or (now >= CLOSE and len(marks) < len(held)):
@@ -305,7 +331,7 @@ class Runner:
         if not st["exit"] and st["plan"] and now > st["plan"]["finish"]:
             prices = {s: marks.get(s) or st["plan"]["ref"][s] for s in held}
             gross, net, beta = exposure({s: float(q) for s, q in held.items()}, prices)
-            if len(held) < 5 or abs(net) > 6000 or abs(beta) > 26000 or gross > 102000:
+            if len(held) < 5 or abs(net) > 6700 or abs(beta) > 38000 or gross > 147000:
                 st["exit"] = "敞口失衡"
         if now - self.last_log >= 60:
             record("运行", minute=round(minute, 2), equity=st["equity"], positions=len(held),

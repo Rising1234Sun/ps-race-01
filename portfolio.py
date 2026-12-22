@@ -8,22 +8,40 @@ BETA = dict(SPY=1, QQQ=1.15, DIA=.87, IWM=1.12, TLT=-.15, GLD=.08, SLV=.3,
             XLE=.75, XLP=.5, XLU=.45, XLV=.6, XLY=1.15, AAPL=1.1, MSFT=1.1,
             AMZN=1.25, NVDA=1.65, AVGO=1.55, TSLA=1.8, PLTR=1.8,
             META=1.25, AMD=1.75, GOOGL=1.12)
-COMPANIES = set("AAPL MSFT NVDA AMZN TSLA AVGO PLTR META AMD GOOGL".split())
+CHIPS = set("NVDA AMD AVGO SMH SOXX MU MRVL ARM TSM INTC ASML QCOM AMAT LRCX KLAC TXN SNDK".split())
+BETA.update({s: 1.55 for s in CHIPS if s not in BETA})
+BETA.update(ORCL=1.2, NFLX=1.2, ADBE=1.2, CRM=1.2, JPM=.95, COST=.75, WMT=.6,
+            LLY=.65, XOM=.85, UNH=.7, CAT=1.15)
+FIRST_GRID = 2
+NOTIONAL = .16
+FRACTION = .65
+TRIGGER = 45
+
+
+def dislocation(history):
+    broad = [path[1]/path[0]-1 for s,path in history.items() if s in ("QQQ", "SPY", "DIA")]
+    group = [path[1]/path[0]-1 for s,path in history.items() if s in CHIPS]
+    if not broad or len(group) < 2:
+        return False
+    shift = statistics.median(group)
+    extra = shift - statistics.median(broad)
+    return abs(shift) > .015 and abs(extra) > .012 and sum(
+        x * shift > 0 for x in group) >= .67 * len(group)
 
 
 def signal(symbol, series):
     prior, opening, *path = series
-    if symbol not in BETA or len(path) < 6 or not all(math.isfinite(p) and p > 0 for p in series):
+    if symbol not in BETA or len(path) < FIRST_GRID or not all(math.isfinite(p) and p > 0 for p in series):
         return None
     gap = opening / prior - 1
     move = path[-1] / opening - 1
-    if abs(gap) > .075 or abs(move) > .08:
+    if abs(gap) > .125 or abs(move) > .09:
         return None
     steps = [b / a - 1 for a, b in zip([opening] + path, path)]
-    if max(map(abs, steps)) > .035:
+    scale = max(.003, math.sqrt(statistics.mean(x*x for x in steps)))
+    if scale > .022:
         return None
-    scale = max(.003, statistics.median(map(abs, steps)) * 5)
-    return move + .65 * gap, scale
+    return gap, move, scale
 
 
 def basket(history, tradable, borrow):
@@ -35,21 +53,26 @@ def basket(history, tradable, borrow):
                 table[s] = value
     if len(table) < 8:
         return {}
-    center = statistics.median(v[0] for v in table.values())
-    residual = {s: (v - center) / scale for s, (v, scale) in table.items()}
+    gap = statistics.median(v[0] for v in table.values())
+    center = statistics.median(v[1] for v in table.values())
+    alpha = .65 if dislocation(history) else 1.
+    residual = {s: (m - center + alpha * (g - gap)) * math.sqrt(.003 / vol)
+                for s, (g, m, vol) in table.items()}
+    sector = [g-gap for s, (g, _, _) in table.items() if s in CHIPS]
+    broad = statistics.median(abs(v[1] - center) for v in table.values())
+    overnight = statistics.median(abs(v[0]) for v in table.values())
+    max_group = 2
+    if len(sector) >= 3:
+        drift = statistics.median(sector)
+        if abs(drift) > .012 and sum(v * drift > 0 for v in sector) >= .67 * len(sector):
+            max_group = 3
     ranked = sorted(table, key=lambda s: (residual[s], s))
     def choose(order, sign):
         group = []
         for s in order:
             if sign * residual[s] <= 0 or (sign < 0 and s not in borrow):
                 continue
-            if s in COMPANIES and len(COMPANIES.intersection(group)) >= 2:
-                continue
-            opening = history[s][1:8]
-            last = history[s][-1]
-            if sign > 0 and last < min(opening) * .997:
-                continue
-            if sign < 0 and last > max(opening) * 1.003:
+            if s in CHIPS and len(CHIPS.intersection(group)) >= max_group:
                 continue
             group.append(s)
             if len(group) == 4:
@@ -63,7 +86,8 @@ def basket(history, tradable, borrow):
         return {}
     signs = {s: side for side, group in ((1, longs), (-1, shorts)) for s in group[:n]}
     beta = abs(sum(sign * BETA[s] for s, sign in signs.items()))
-    size = min(.115, .20 / max(.01, beta))
+    size = min(NOTIONAL, .32 / max(.01, beta))
+    size *= min(1., .022 / max(.0001, overnight), .012 / max(.0001, broad))
     return {s: size * sign for s, sign in signs.items()}
 
 
@@ -84,8 +108,6 @@ def stop_reason(equity, peak, count, minute):
         return "收盘"
     if equity <= 99550 or peak - equity >= 550:
         return "亏损限额"
-    if equity >= 100820:
-        return "止盈"
-    if peak >= 100280 and equity <= max(100060, peak - 200):
+    if peak >= 100300 and equity <= max(100070, peak - 320):
         return "保护收益"
     return ""

@@ -167,7 +167,7 @@ class Ledger:
             need(not st["exit"] and START <= now < START + 180 * 60, "禁止开新仓")
             need(symbol in st["tradable"] and (delta > 0 or symbol in st["borrow"]), "标的不合规")
             target = Decimal(st["plan"]["targets"][symbol])
-            need(delta == target - held and abs(held + delta) * Decimal(str(price)) <= 12500,
+            need(delta == target - held and abs(held + delta) * Decimal(str(price)) <= 18000,
                  "目标仓位异常")
         seq = st["seq"] + 1
         req = order_body(self.prefix + str(seq), symbol, delta, price, closing, session, now)

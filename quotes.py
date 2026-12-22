@@ -16,8 +16,11 @@ from zoneinfo import ZoneInfo
 
 NY = ZoneInfo("America/New_York")
 TRACK = ("SPY QQQ IWM DIA TLT GLD SLV XLE XLP XLU XLV XLY AAPL MSFT NVDA "
-         "AMZN TSLA AVGO PLTR META AMD GOOGL").split()
-NASDAQ = set("QQQ TLT AAPL MSFT NVDA AMZN TSLA AVGO PLTR META AMD GOOGL".split())
+         "AMZN TSLA AVGO PLTR META AMD GOOGL SMH SOXX MU MRVL ARM TSM INTC "
+         "ASML QCOM AMAT LRCX KLAC TXN SNDK ORCL NFLX ADBE CRM JPM COST WMT "
+         "LLY XOM UNH CAT").split()
+ARCA = set("SPY IWM DIA GLD SLV XLE XLP XLU XLV XLY".split())
+NYSE = set("TSM ORCL CRM JPM WMT LLY XOM UNH CAT".split())
 
 
 class Tick(NamedTuple):
@@ -62,7 +65,7 @@ def cnbc(extended=False):
 
 
 def east():
-    codes = ",".join(f"{105 if s in NASDAQ else 107}.{s}" for s in TRACK)
+    codes = ",".join(f"{107 if s in ARCA else 106 if s in NYSE else 105}.{s}" for s in TRACK)
     raw = fetch("push2.eastmoney.com", "/api/qt/ulist.np/get",
                 dict(fltt=2, secids=codes, fields="f2,f12,f13,f17,f18,f124"))
     for x in json.loads(raw)["data"]["diff"]:
@@ -203,6 +206,15 @@ class Feeds:
         now = time.time()
         http = select(sources, now)
         if not extended:
+            # 延时源只补同一常规盘的开盘价与昨收，委托仍要求新鲜的成交价。
+            day = dt.datetime.fromtimestamp(now, NY)
+            start = day.replace(hour=9, minute=30, second=0, microsecond=0).timestamp()
+            for source in sources:
+                for symbol, quote in source.items():
+                    if (symbol in TRACK and start <= quote.stamp <= now + 2 and
+                            5 < quote.opening < 10000 and 5 < quote.previous < 10000
+                            and .82 < quote.opening / quote.previous < 1.18):
+                        self.bases.setdefault(symbol, (quote.opening, quote.previous))
             for symbol, quote in http.items():
                 self.bases[symbol] = (quote.opening, quote.previous)
         live = self.stream.snapshot(self.bases, 2 if extended else 1)
